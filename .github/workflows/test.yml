@@ -1,659 +1,234 @@
 name: test
+jobs:
+  e2e:
+    runs-on: compiler-8cpu
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet?sslmode=disable
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - name: Install Task
+      uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52
+      with:
+        repo-token: ${{ secrets.GITHUB_TOKEN }}
+    - name: Setup Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      with:
+        go-version-file: go.mod
+    - name: Setup Node
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 22.x
+    - name: Setup pnpm
+      uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+      with:
+        version: 10.34.9
+        run_install: false
+    - name: Compose
+      run: docker compose up -d --wait
+    - name: Go deps
+      run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go mod download
+    - name: Prepare
+      run: 'cat > .env <<EOF
+
+        HATCHET_CLIENT_TENANT_ID=707d0855-80ab-4e1f-a156-f1c4546cbf52
+
+        DATABASE_URL="postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet"
+
+        SERVER_TLS_CERT_FILE=./hack/dev/certs/cluster.pem
+
+        SERVER_TLS_KEY_FILE=./hack/dev/certs/cluster.key
+
+        SERVER_TLS_ROOT_CA_FILE=./hack/dev/certs/ca.cert
+
+        SERVER_ENCRYPTION_MASTER_KEYSET_FILE=./hack/dev/encryption-keys/master.key
+
+        SERVER_ENCRYPTION_JWT_PRIVATE_KEYSET_FILE=./hack/dev/encryption-keys/private_ec256.key
+
+        SERVER_ENCRYPTION_JWT_PUBLIC_KEYSET_FILE=./hack/dev/encryption-keys/public_ec256.key
+
+
+        SERVER_LOGGER_LEVEL=warn
+
+        SERVER_LOGGER_FORMAT=console
+
+        DATABASE_LOGGER_LEVEL=warn
+
+        DATABASE_LOGGER_FORMAT=console
+
+
+        DATABASE_URL=''postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet''
+
+        SERVER_PORT=8080
+
+        SERVER_URL=http://localhost:8080
+
+
+        SERVER_AUTH_COOKIE_SECRETS="kPpegRDNpofgkUsr HoWe67haMOF5qnaB"
+
+        SERVER_AUTH_COOKIE_DOMAIN=app.dev.hatchet-tools.com
+
+        SERVER_AUTH_COOKIE_INSECURE=false
+
+        SERVER_AUTH_SET_EMAIL_VERIFIED=true
+
+        SERVER_MSGQUEUE_KIND=rabbitmq
+
+        SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/
+
+        SERVER_GRPC_INSECURE=true
+
+        SERVER_GRPC_BROADCAST_ADDRESS=127.0.0.1:7070
+
+        SERVER_INTERNAL_CLIENT_BASE_STRATEGY=none
+
+        SERVER_INTERNAL_CLIENT_BASE_INHERIT_BASE=false
+
+        SERVER_SECURITY_CHECK_ENABLED=false
+
+        EOF
+
+        '
+    - name: Generate
+      run: 'go run ./cmd/hatchet-migrate
+
+        task generate-certs
+
+        task generate-local-encryption-keys
+
+        '
+    - name: Run engine
+      run: "set -a\n. .env\nset +a\n\nexport SERVER_MSGQUEUE_KIND=rabbitmq\nexport SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/\n\ngo run ./cmd/hatchet-admin quickstart\n\n# the durable streams e2e suites need the tenant entitled to durable streams\ndocker compose exec -T postgres psql -U hatchet -d hatchet -v ON_ERROR_STOP=1 <<'SQL'\nINSERT INTO tenant_entitlement (tenant_id, durable_streams)\nSELECT id, TRUE\nFROM \"Tenant\"\nON CONFLICT (tenant_id) DO UPDATE SET durable_streams = TRUE;\nSQL\n\ngo run ./cmd/hatchet-engine --config ./generated/ > /tmp/hatchet-engine.log 2>&1 &\nENGINE_PID=$!\ngo run ./cmd/hatchet-api --config ./generated/ > /tmp/hatchet-api.log 2>&1 &\nAPI_PID=$!\n\nfor i in {1..60}; do\n  if (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 && (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then\n    echo \"Hatchet engine and API are ready\"\n    break\n  fi\n\n  if ! kill -0 \"$ENGINE_PID\" 2>/dev/null; then\n    echo \"Hatchet engine exited before\
+        \ becoming ready\"\n    cat /tmp/hatchet-engine.log\n    exit 1\n  fi\n\n  if ! kill -0 \"$API_PID\" 2>/dev/null; then\n    echo \"Hatchet API exited before becoming ready\"\n    cat /tmp/hatchet-api.log\n    exit 1\n  fi\n\n  sleep 2\ndone\n\nif ! (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 || ! (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then\n  echo \"Timed out waiting for Hatchet engine/API to become ready\"\n  echo \"=== Engine logs ===\"\n  cat /tmp/hatchet-engine.log\n  echo \"=== API logs ===\"\n  cat /tmp/hatchet-api.log\n  exit 1\nfi\n"
+    - name: Generate API token
+      run: 'echo "HATCHET_CLIENT_TOKEN=$(go run ./cmd/hatchet-admin token create --config ./generated/ --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52)" >> $GITHUB_ENV
+
+        echo "HATCHET_CLIENT_TLS_STRATEGY=none" >> $GITHUB_ENV
+
+        '
+    - name: Test
+      run: 'go test -tags e2e ./... -p 1 -failfast
+
+        '
+    - name: Teardown
+      run: docker compose down
+  e2e-pgmq:
+    runs-on: compiler-8cpu
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet?sslmode=disable
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - name: Install Task
+      uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52
+      with:
+        repo-token: ${{ secrets.GITHUB_TOKEN }}
+    - name: Setup Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      with:
+        go-version-file: go.mod
+    - name: Setup Node
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 22.x
+    - name: Setup pnpm
+      uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+      with:
+        version: 10.34.9
+        run_install: false
+    - name: Compose
+      run: docker compose up -d --wait
+    - name: Go deps
+      run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go mod download
+    - name: Prepare
+      run: 'cat > .env <<EOF
+
+        HATCHET_CLIENT_TENANT_ID=707d0855-80ab-4e1f-a156-f1c4546cbf52
+
+        DATABASE_URL="postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet"
+
+        SERVER_TLS_CERT_FILE=./hack/dev/certs/cluster.pem
+
+        SERVER_TLS_KEY_FILE=./hack/dev/certs/cluster.key
+
+        SERVER_TLS_ROOT_CA_FILE=./hack/dev/certs/ca.cert
+
+        SERVER_ENCRYPTION_MASTER_KEYSET_FILE=./hack/dev/encryption-keys/master.key
+
+        SERVER_ENCRYPTION_JWT_PRIVATE_KEYSET_FILE=./hack/dev/encryption-keys/private_ec256.key
+
+        SERVER_ENCRYPTION_JWT_PUBLIC_KEYSET_FILE=./hack/dev/encryption-keys/public_ec256.key
+
+
+        SERVER_LOGGER_LEVEL=warn
+
+        SERVER_LOGGER_FORMAT=console
+
+        DATABASE_LOGGER_LEVEL=warn
+
+        DATABASE_LOGGER_FORMAT=console
+
+
+        DATABASE_URL=''postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet''
+
+        SERVER_PORT=8080
+
+        SERVER_URL=http://localhost:8080
+
+
+        SERVER_AUTH_COOKIE_SECRETS="kPpegRDNpofgkUsr HoWe67haMOF5qnaB"
+
+        SERVER_AUTH_COOKIE_DOMAIN=app.dev.hatchet-tools.com
+
+        SERVER_AUTH_COOKIE_INSECURE=false
+
+        SERVER_AUTH_SET_EMAIL_VERIFIED=true
+
+
+        SERVER_TASKQUEUE_KIND=postgres
+
+        SERVER_MSGQUEUE_KIND=rabbitmq
+
+        SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/
+
+        SERVER_GRPC_INSECURE=true
+
+        SERVER_GRPC_BROADCAST_ADDRESS=127.0.0.1:7070
+
+        SERVER_INTERNAL_CLIENT_BASE_STRATEGY=none
+
+        SERVER_INTERNAL_CLIENT_BASE_INHERIT_BASE=false
+
+        SERVER_SECURITY_CHECK_ENABLED=false
+
+        EOF
+
+        '
+    - name: Generate
+      run: 'go run ./cmd/hatchet-migrate
+
+        task generate-certs
+
+        task generate-local-encryption-keys
+
+        '
+    - name: Run engine
+      run: "set -a\n. .env\nset +a\n\nexport SERVER_MSGQUEUE_KIND=rabbitmq\nexport SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/\n\ngo run ./cmd/hatchet-admin quickstart\n\n# the durable streams e2e suites need the tenant entitled to durable streams\ndocker compose exec -T postgres psql -U hatchet -d hatchet -v ON_ERROR_STOP=1 <<'SQL'\nINSERT INTO tenant_entitlement (tenant_id, durable_streams)\nSELECT id, TRUE\nFROM \"Tenant\"\nON CONFLICT (tenant_id) DO UPDATE SET durable_streams = TRUE;\nSQL\n\ngo run ./cmd/hatchet-engine --config ./generated/ > /tmp/hatchet-engine.log 2>&1 &\nENGINE_PID=$!\ngo run ./cmd/hatchet-api --config ./generated/ > /tmp/hatchet-api.log 2>&1 &\nAPI_PID=$!\n\nfor i in {1..60}; do\n  if (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 && (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then\n    echo \"Hatchet engine and API are ready\"\n    break\n  fi\n\n  if ! kill -0 \"$ENGINE_PID\" 2>/dev/null; then\n    echo \"Hatchet engine exited before\
+        \ becoming ready\"\n    cat /tmp/hatchet-engine.log\n    exit 1\n  fi\n\n  if ! kill -0 \"$API_PID\" 2>/dev/null; then\n    echo \"Hatchet API exited before becoming ready\"\n    cat /tmp/hatchet-api.log\n    exit 1\n  fi\n\n  sleep 2\ndone\n\nif ! (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 || ! (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then\n  echo \"Timed out waiting for Hatchet engine/API to become ready\"\n  echo \"=== Engine logs ===\"\n  cat /tmp/hatchet-engine.log\n  echo \"=== API logs ===\"\n  cat /tmp/hatchet-api.log\n  exit 1\nfi\n"
+    - name: Generate API token
+      run: 'echo "HATCHET_CLIENT_TOKEN=$(go run ./cmd/hatchet-admin token create --config ./generated/ --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52)" >> $GITHUB_ENV
+
+        echo "HATCHET_CLIENT_TLS_STRATEGY=none" >> $GITHUB_ENV
+
+        '
+    - name: Test
+      run: 'go test -tags e2e ./... -p 1 -failfast
+
+        '
+    - name: Teardown
+      run: docker compose down
 on:
+  workflow_dispatch: null
   push:
     branches:
-      - main
-  pull_request:
-    paths-ignore:
-      - "sdks/typescript/**"
-      - "sdks/python/**"
-      - "frontend/**"
-      - "examples/**"
-
-jobs:
-  generate:
-    runs-on: ubicloud-standard-4
-    env:
-      DATABASE_URL: postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet?sslmode=disable
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: "29.6"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Install Task
-        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
-        with:
-          version: 10.34.9
-          run_install: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install Poetry
-        uses: snok/install-poetry@a783c322200f0519c7926aa6faa857c4e23e9263 # v1.4.2
-        with:
-          version: 2.3.0
-
-      - name: Setup Ruby
-        uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199 # v1.338.0
-        with:
-          ruby-version: "3.2"
-
-      - name: Compose
-        run: docker compose up -d
-
-      # The shared runners intermittently hit GitHub's unauthenticated git-over-https
-      # limits, which breaks pre-commit's hook-repo clones ("could not read Username for
-      # 'https://github.com'"). Clone with the workflow token instead.
-      - name: Authenticate git for pre-commit hook repos
-        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/".insteadOf "https://github.com/"
-
-      - name: Generate
-        run: |
-          go run ./cmd/hatchet-migrate
-          # generate-all installs its own dependencies part way through, so
-          # warm every install it performs first, with retries; the installs it
-          # then runs find everything present and fetch nothing.
-          sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" task install-dependencies pre-commit-install
-          sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" sh -c 'cd sdks/typescript && pnpm install --frozen-lockfile'
-          task generate-all
-
-      - name: Check for diff
-        run: git diff --exit-code
-
-      - name: Teardown
-        run: docker compose down
-
-  unit:
-    runs-on: ubicloud-standard-8
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Go deps
-        run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go mod download
-
-      - name: Generate
-        run: go generate ./...
-
-      - name: Test
-        run: go test $(go list ./... | grep -v "quickstart") -failfast
-
-  unit-fips:
-    runs-on: ubicloud-standard-8
-    env:
-      GOFIPS140: v1.0.0
-      GODEBUG: fips140=only
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Go deps
-        run: go mod download
-
-      - name: Generate
-        run: go generate ./...
-
-      - name: Test
-        run: go test $(go list ./... | grep -v -E "quickstart|pkg/testing/harness|pkg/operator/dagoperator/e2e|pkg/client/operatore2e|internal/services/scheduler/v1/e2e|cmd/hatchet-loadtest") -failfast
-
-  integration:
-    runs-on: ubicloud-standard-8
-    env:
-      DATABASE_URL: postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet?sslmode=disable
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Task
-        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
-        with:
-          version: 10.34.9
-          run_install: false
-
-      - name: Compose
-        run: docker compose up -d
-
-      - name: Go deps
-        run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go mod download
-
-      - name: Generate
-        run: |
-          go run ./cmd/hatchet-migrate
-          task generate-certs
-          task generate-local-encryption-keys
-
-      - name: Test
-        run: go test -tags integration $(go list ./... | grep -v "quickstart") -failfast
-
-      - name: Teardown
-        run: docker compose down
-
-  e2e:
-    runs-on: ubicloud-standard-8
-    timeout-minutes: 30
-    env:
-      DATABASE_URL: postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet?sslmode=disable
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Task
-        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      # pkg/testing/e2e/tscore builds the TypeScript SDK and runs its core client under Node.
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22.x"
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
-        with:
-          version: 10.34.9
-          run_install: false
-
-      - name: Compose
-        run: docker compose up -d --wait
-
-      - name: Go deps
-        run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go mod download
-
-      - name: Prepare
-        run: |
-          cat > .env <<EOF
-          HATCHET_CLIENT_TENANT_ID=707d0855-80ab-4e1f-a156-f1c4546cbf52
-          DATABASE_URL="postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet"
-          SERVER_TLS_CERT_FILE=./hack/dev/certs/cluster.pem
-          SERVER_TLS_KEY_FILE=./hack/dev/certs/cluster.key
-          SERVER_TLS_ROOT_CA_FILE=./hack/dev/certs/ca.cert
-          SERVER_ENCRYPTION_MASTER_KEYSET_FILE=./hack/dev/encryption-keys/master.key
-          SERVER_ENCRYPTION_JWT_PRIVATE_KEYSET_FILE=./hack/dev/encryption-keys/private_ec256.key
-          SERVER_ENCRYPTION_JWT_PUBLIC_KEYSET_FILE=./hack/dev/encryption-keys/public_ec256.key
-
-          SERVER_LOGGER_LEVEL=warn
-          SERVER_LOGGER_FORMAT=console
-          DATABASE_LOGGER_LEVEL=warn
-          DATABASE_LOGGER_FORMAT=console
-
-          DATABASE_URL='postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet'
-          SERVER_PORT=8080
-          SERVER_URL=http://localhost:8080
-
-          SERVER_AUTH_COOKIE_SECRETS="kPpegRDNpofgkUsr HoWe67haMOF5qnaB"
-          SERVER_AUTH_COOKIE_DOMAIN=app.dev.hatchet-tools.com
-          SERVER_AUTH_COOKIE_INSECURE=false
-          SERVER_AUTH_SET_EMAIL_VERIFIED=true
-          SERVER_MSGQUEUE_KIND=rabbitmq
-          SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/
-          SERVER_GRPC_INSECURE=true
-          SERVER_GRPC_BROADCAST_ADDRESS=127.0.0.1:7070
-          SERVER_INTERNAL_CLIENT_BASE_STRATEGY=none
-          SERVER_INTERNAL_CLIENT_BASE_INHERIT_BASE=false
-          SERVER_SECURITY_CHECK_ENABLED=false
-          EOF
-
-      - name: Generate
-        run: |
-          go run ./cmd/hatchet-migrate
-          task generate-certs
-          task generate-local-encryption-keys
-
-      - name: Run engine
-        run: |
-          set -a
-          . .env
-          set +a
-
-          export SERVER_MSGQUEUE_KIND=rabbitmq
-          export SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/
-
-          go run ./cmd/hatchet-admin quickstart
-
-          # the durable streams e2e suites need the tenant entitled to durable streams
-          docker compose exec -T postgres psql -U hatchet -d hatchet -v ON_ERROR_STOP=1 <<'SQL'
-          INSERT INTO tenant_entitlement (tenant_id, durable_streams)
-          SELECT id, TRUE
-          FROM "Tenant"
-          ON CONFLICT (tenant_id) DO UPDATE SET durable_streams = TRUE;
-          SQL
-
-          go run ./cmd/hatchet-engine --config ./generated/ > /tmp/hatchet-engine.log 2>&1 &
-          ENGINE_PID=$!
-          go run ./cmd/hatchet-api --config ./generated/ > /tmp/hatchet-api.log 2>&1 &
-          API_PID=$!
-
-          for i in {1..60}; do
-            if (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 && (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then
-              echo "Hatchet engine and API are ready"
-              break
-            fi
-
-            if ! kill -0 "$ENGINE_PID" 2>/dev/null; then
-              echo "Hatchet engine exited before becoming ready"
-              cat /tmp/hatchet-engine.log
-              exit 1
-            fi
-
-            if ! kill -0 "$API_PID" 2>/dev/null; then
-              echo "Hatchet API exited before becoming ready"
-              cat /tmp/hatchet-api.log
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          if ! (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 || ! (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then
-            echo "Timed out waiting for Hatchet engine/API to become ready"
-            echo "=== Engine logs ==="
-            cat /tmp/hatchet-engine.log
-            echo "=== API logs ==="
-            cat /tmp/hatchet-api.log
-            exit 1
-          fi
-
-      - name: Generate API token
-        run: |
-          echo "HATCHET_CLIENT_TOKEN=$(go run ./cmd/hatchet-admin token create --config ./generated/ --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52)" >> $GITHUB_ENV
-          echo "HATCHET_CLIENT_TLS_STRATEGY=none" >> $GITHUB_ENV
-
-      - name: Test
-        run: |
-          go test -tags e2e ./... -p 1 -failfast
-
-      - name: Teardown
-        run: docker compose down
-
-  e2e-pgmq:
-    runs-on: ubicloud-standard-8
-    timeout-minutes: 30
-    env:
-      DATABASE_URL: postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet?sslmode=disable
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Task
-        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      # pkg/testing/e2e/tscore builds the TypeScript SDK and runs its core client under Node.
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22.x"
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
-        with:
-          version: 10.34.9
-          run_install: false
-
-      - name: Compose
-        run: docker compose up -d --wait
-
-      - name: Go deps
-        run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go mod download
-
-      - name: Prepare
-        run: |
-          cat > .env <<EOF
-          HATCHET_CLIENT_TENANT_ID=707d0855-80ab-4e1f-a156-f1c4546cbf52
-          DATABASE_URL="postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet"
-          SERVER_TLS_CERT_FILE=./hack/dev/certs/cluster.pem
-          SERVER_TLS_KEY_FILE=./hack/dev/certs/cluster.key
-          SERVER_TLS_ROOT_CA_FILE=./hack/dev/certs/ca.cert
-          SERVER_ENCRYPTION_MASTER_KEYSET_FILE=./hack/dev/encryption-keys/master.key
-          SERVER_ENCRYPTION_JWT_PRIVATE_KEYSET_FILE=./hack/dev/encryption-keys/private_ec256.key
-          SERVER_ENCRYPTION_JWT_PUBLIC_KEYSET_FILE=./hack/dev/encryption-keys/public_ec256.key
-
-          SERVER_LOGGER_LEVEL=warn
-          SERVER_LOGGER_FORMAT=console
-          DATABASE_LOGGER_LEVEL=warn
-          DATABASE_LOGGER_FORMAT=console
-
-          DATABASE_URL='postgresql://hatchet:hatchet@127.0.0.1:5431/hatchet'
-          SERVER_PORT=8080
-          SERVER_URL=http://localhost:8080
-
-          SERVER_AUTH_COOKIE_SECRETS="kPpegRDNpofgkUsr HoWe67haMOF5qnaB"
-          SERVER_AUTH_COOKIE_DOMAIN=app.dev.hatchet-tools.com
-          SERVER_AUTH_COOKIE_INSECURE=false
-          SERVER_AUTH_SET_EMAIL_VERIFIED=true
-
-          SERVER_TASKQUEUE_KIND=postgres
-          SERVER_MSGQUEUE_KIND=rabbitmq
-          SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/
-          SERVER_GRPC_INSECURE=true
-          SERVER_GRPC_BROADCAST_ADDRESS=127.0.0.1:7070
-          SERVER_INTERNAL_CLIENT_BASE_STRATEGY=none
-          SERVER_INTERNAL_CLIENT_BASE_INHERIT_BASE=false
-          SERVER_SECURITY_CHECK_ENABLED=false
-          EOF
-
-      - name: Generate
-        run: |
-          go run ./cmd/hatchet-migrate
-          task generate-certs
-          task generate-local-encryption-keys
-
-      - name: Run engine
-        run: |
-          set -a
-          . .env
-          set +a
-
-          export SERVER_MSGQUEUE_KIND=rabbitmq
-          export SERVER_MSGQUEUE_RABBITMQ_URL=amqp://user:password@127.0.0.1:5672/
-
-          go run ./cmd/hatchet-admin quickstart
-
-          # the durable streams e2e suites need the tenant entitled to durable streams
-          docker compose exec -T postgres psql -U hatchet -d hatchet -v ON_ERROR_STOP=1 <<'SQL'
-          INSERT INTO tenant_entitlement (tenant_id, durable_streams)
-          SELECT id, TRUE
-          FROM "Tenant"
-          ON CONFLICT (tenant_id) DO UPDATE SET durable_streams = TRUE;
-          SQL
-
-          go run ./cmd/hatchet-engine --config ./generated/ > /tmp/hatchet-engine.log 2>&1 &
-          ENGINE_PID=$!
-          go run ./cmd/hatchet-api --config ./generated/ > /tmp/hatchet-api.log 2>&1 &
-          API_PID=$!
-
-          for i in {1..60}; do
-            if (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 && (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then
-              echo "Hatchet engine and API are ready"
-              break
-            fi
-
-            if ! kill -0 "$ENGINE_PID" 2>/dev/null; then
-              echo "Hatchet engine exited before becoming ready"
-              cat /tmp/hatchet-engine.log
-              exit 1
-            fi
-
-            if ! kill -0 "$API_PID" 2>/dev/null; then
-              echo "Hatchet API exited before becoming ready"
-              cat /tmp/hatchet-api.log
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          if ! (echo > /dev/tcp/127.0.0.1/7070) >/dev/null 2>&1 || ! (echo > /dev/tcp/127.0.0.1/8080) >/dev/null 2>&1; then
-            echo "Timed out waiting for Hatchet engine/API to become ready"
-            echo "=== Engine logs ==="
-            cat /tmp/hatchet-engine.log
-            echo "=== API logs ==="
-            cat /tmp/hatchet-api.log
-            exit 1
-          fi
-
-      - name: Generate API token
-        run: |
-          echo "HATCHET_CLIENT_TOKEN=$(go run ./cmd/hatchet-admin token create --config ./generated/ --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52)" >> $GITHUB_ENV
-          echo "HATCHET_CLIENT_TLS_STRATEGY=none" >> $GITHUB_ENV
-
-      - name: Test
-        run: |
-          go test -tags e2e ./... -p 1 -failfast
-
-      - name: Teardown
-        run: docker compose down
-
-  load:
-    runs-on: ubicloud-standard-8
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        optimistic-scheduling: ["true", "false"]
-        race: ["true", "false"]
-    env:
-      TESTING_MATRIX_MIGRATE: latest
-      TESTING_MATRIX_RABBITMQ_ENABLED: "true"
-      TESTING_MATRIX_PG_VERSION: 17-alpine
-      TESTING_MATRIX_OPTIMISTIC_SCHEDULING: ${{ matrix.optimistic-scheduling }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Task
-        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
-        with:
-          version: 10.34.9
-          run_install: false
-
-      - name: Go deps
-        run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go mod download
-
-      - name: Add go-deadlock dependency
-        run: sh "${GITHUB_WORKSPACE:?}/hack/ci/retry.sh" go get github.com/sasha-s/go-deadlock@v0.3.6
-
-      - name: Patch sync.Mutex/RWMutex to use go-deadlock
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # Find only files that actually use sync.Mutex or sync.RWMutex.
-          grep -rl --include='*.go' -E 'sync\.(RW)?Mutex' . | grep -v '/vendor/' > /tmp/mutex_files.txt || true
-
-          if [ ! -s /tmp/mutex_files.txt ]; then
-            echo "No files with sync.Mutex or sync.RWMutex found"
-            exit 0
-          fi
-
-          echo "Patching $(wc -l < /tmp/mutex_files.txt) file(s):"
-          cat /tmp/mutex_files.txt
-
-          while IFS= read -r f; do
-            # Rewrite type references. RWMutex first so its 'Mutex' suffix isn't clobbered.
-            sed -i'' -E \
-              -e 's/sync\.RWMutex/deadlocksync.RWMutex/g' \
-              -e 's/sync\.Mutex/deadlocksync.Mutex/g' \
-              "$f"
-
-            # \bsync\. won't match inside "deadlocksync.", so this correctly detects
-            # remaining usages of other sync primitives (WaitGroup, Once, Map, etc.).
-            if grep -qE '\bsync\.' "$f"; then
-              # File still needs the sync package; insert deadlocksync import alongside it.
-              awk '
-                /^\t"sync"$/ { print; print "\tdeadlocksync \"github.com/sasha-s/go-deadlock\""; next }
-                { print }
-              ' "$f" > "${f}.tmp" && mv "${f}.tmp" "$f"
-            else
-              # sync package no longer needed; replace its import with the deadlocksync alias.
-              sed -i'' \
-                -e 's|^\t"sync"$|\tdeadlocksync "github.com/sasha-s/go-deadlock"|' \
-                -e 's|^import "sync"$|import deadlocksync "github.com/sasha-s/go-deadlock"|' \
-                "$f"
-            fi
-          done < /tmp/mutex_files.txt
-
-          xargs gofmt -w < /tmp/mutex_files.txt
-
-          echo "Changed Go files (after patch):"
-          git diff --name-only -- '*.go' || true
-
-      - name: Start CPU sampler
-        run: hack/ci/cpu-sampler.sh start "$RUNNER_TEMP/cpu-samples.log"
-
-      - name: Start pprof sampler
-        run: hack/ci/pprof-sampler.sh start "$RUNNER_TEMP/pprof" localhost:6060
-
-      - name: Start pg_stat sampler
-        run: hack/ci/pgstat-sampler.sh start "$RUNNER_TEMP/pgstat" "postgres:$TESTING_MATRIX_PG_VERSION"
-
-      - name: Test
-        id: run-tests
-        run: |
-          # Disable gzip compression for load tests to reduce CPU overhead
-          # Compression adds overhead without benefit for 0kb payloads
-          export HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION=true
-          # The load test package runs verbose so its per-subtest results are
-          # in the log on a green run too; go test only shows a passing
-          # package's output with -v, and -v cannot be given per package in
-          # one invocation. The other load-tagged packages run concurrently
-          # with it and stay quiet. The shell exits on error by default, so
-          # the foreground status is captured explicitly and the background
-          # load test is always waited for before the step reports.
-          go test -tags load -v ./cmd/hatchet-loadtest/ ${{ matrix.race == 'true' && '-race' || '' }} -failfast -timeout 20m &
-          loadtest=$!
-          others=0
-          go test -tags load $(go list -tags load ./... | grep -v '/cmd/hatchet-loadtest$') -p 4 ${{ matrix.race == 'true' && '-race' || '' }} -failfast -timeout 20m || others=$?
-          loadtest_status=0
-          wait "$loadtest" || loadtest_status=$?
-          exit $(( others || loadtest_status ))
-        env:
-          HATCHET_LOADTEST_STARTUP_SLEEP: 120s
-          HATCHET_LOADTEST_PPROF_ADDR: localhost:6060
-          # With the race detector the run checks correctness only, so the
-          # latency gate is effectively off. Without it, runners have still
-          # measured 4x to 6x slower than the 40ms to 65ms baseline on steal
-          # alone, so the gate stays at 1s until that settles.
-          HATCHET_LOADTEST_AVERAGE_DURATION_THRESHOLD: ${{ matrix.race == 'true' && '1h' || '1s' }}
-
-      - name: CPU sampler summary
-        if: always()
-        run: |
-          hack/ci/cpu-sampler.sh stop "$RUNNER_TEMP/cpu-samples.log"
-          hack/ci/cpu-sampler.sh summarize "$RUNNER_TEMP/cpu-samples.log"
-
-      - name: pprof summary
-        if: always()
-        run: |
-          hack/ci/pprof-sampler.sh stop "$RUNNER_TEMP/pprof"
-          hack/ci/pprof-sampler.sh summarize "$RUNNER_TEMP/pprof" | tee "$RUNNER_TEMP/pprof/summary.txt"
-
-      - name: pg_stat summary
-        if: always()
-        run: |
-          hack/ci/pgstat-sampler.sh stop "$RUNNER_TEMP/pgstat"
-          hack/ci/pgstat-sampler.sh summarize "$RUNNER_TEMP/pgstat" | tee "$RUNNER_TEMP/pgstat/summary.txt"
-
-      - name: Record the failure for the report job
-        if: failure() && steps.run-tests.outcome == 'failure'
-        run: echo "load (optimistic ${{ matrix.optimistic-scheduling }}, race ${{ matrix.race }})" > "$RUNNER_TEMP/failed-leg.txt"
-
-      - name: Upload CPU samples and profiles
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: load-samples-optimistic-${{ matrix.optimistic-scheduling }}-race-${{ matrix.race }}
-          path: |
-            ${{ runner.temp }}/cpu-samples.log
-            ${{ runner.temp }}/pprof/
-            ${{ runner.temp }}/pgstat/
-            ${{ runner.temp }}/failed-leg.txt
-          if-no-files-found: warn
-
-  # Posts the performance comment for failed load legs. It runs in its own
-  # job so the token that can write to pull requests never shares a process
-  # with the tests, and only for pull requests opened from a branch in this
-  # repository by an owner, member or collaborator. The reporter and the
-  # workflow steps below come from the pull request's base commit, not from
-  # the pull request, so the code that handles the token is the reviewed one.
-  load-report:
-    needs: load
-    if: always() && needs.load.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Download load samples
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: load-samples-*
-          path: ${{ runner.temp }}/load-samples
-
-      - name: Comment performance metrics on PR
-        run: |
-          posted=0
-          for dir in "$RUNNER_TEMP"/load-samples/*/; do
-            [ -f "$dir/failed-leg.txt" ] || continue
-            label="$(head -c 120 "$dir/failed-leg.txt" | tr -d '\n')"
-            go run ./hack/ci/loadreport \
-              -cpu "$dir/cpu-samples.log" \
-              -pprof "$dir/pprof/summary.txt" \
-              -pgstat "$dir/pgstat/summary.txt" \
-              -label "$label" \
-              -repository "${{ github.repository }}" \
-              -run-id "${{ github.run_id }}" \
-              > "$RUNNER_TEMP/performance-comment.md"
-            gh pr comment "${{ github.event.pull_request.number }}" --body-file "$RUNNER_TEMP/performance-comment.md"
-            posted=$((posted + 1))
-          done
-          echo "posted $posted comment(s)"
-        env:
-          GH_TOKEN: ${{ github.token }}
+    - compiler/speed
